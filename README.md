@@ -1,7 +1,6 @@
 # visual-tcav
 
-[![PyPI version](https://badge.fury.io/py/visual-tcav.svg)](https://badge.fury.io/py/visual-tcav)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://pypi.org/project/visual-tcav/)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.10-blue)](#requirements)
 [![PyTorch](https://img.shields.io/badge/PyTorch-%3E%3D2.0-orange)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -11,23 +10,13 @@ Given a test image and a human-understandable concept (e.g. *"stripes"*), **visu
 - A **concept map** — a heatmap showing *where* a CNN detected that concept in the image
 - An **attribution score** — measuring *how much* the concept influenced the model's prediction
 
-Based on:
-<!-- > De Santis*, Campi*, Bianchi, Brambilla, *Visual-TCAV: Concept-based Attribution and Saliency Maps for Post-hoc Explainability in Image Classification*, 2025. [arXiv:2411.05698](https://arxiv.org/abs/2411.05698) -->
-> De Santis*, Campi*, Bianchi, Brambilla, *Visual-TCAV: Concept-based Attribution and Saliency Maps for Post-hoc Explainability in Image Classification*, **Transactions on Machine Learning Research (TMLR), 2025**. [OpenReview](https://openreview.net/forum?id=SLh00W5rhu)
+> Antonio De Santis\*, Riccardo Campi\*, Matteo Bianchi, Marco Brambilla, *Visual-TCAV: Concept-based Attribution and Saliency Maps for Post-hoc Explainability in Image Classification*, **Transactions on Machine Learning Research (TMLR), 2026**. [OpenReview](https://openreview.net/forum?id=SLh00W5rhu)
+>
+> \*equal contribution
 
 ---
 
 ## Installation
-
-**pip** (recommended):
-```bash
-pip install visual-tcav
-```
-
-**conda**:
-```bash
-conda install -c conda-forge visual-tcav
-```
 
 **From source**:
 ```bash
@@ -36,18 +25,14 @@ cd visual-tcav
 pip install -e .
 ```
 
-**Without installation**:
+**Run from the checkout**:
 ```bash
 git clone https://github.com/DataSciencePolimi/visual-tcav.git
 cd visual-tcav
 pip install -r requirements.txt
 ```
 
-**Text-to-Concept extension** (requires CLIP):
-```bash
-pip install visual-tcav[text-to-concept]
-pip install git+https://github.com/openai/CLIP.git
-```
+From the checkout, use `python -m visual_tcav` to run the CLI.
 
 ---
 
@@ -70,11 +55,11 @@ available_layers("resnet50")
 # Step 2 — instantiate with full configuration
 tcav = LocalVisualTCAV(
     model="resnet50",
-    test_image_path="./examples/data/test_images/zebra.jpg",
+    test_image_path="./data/test_images/zebra.jpg",
     concept_names=["striped", "dotted"],
-    concept_base_dir="./examples/data/concept_images",
-    random_dir="./examples/data/concept_images/random",
-    layer_names=["layer4"],
+    concept_base_dir="./data/concept_images",
+    random_dir="./data/concept_images/random",
+    layer_names=["layer1", "layer2", "layer3", "layer4"],
     cache_dir="./.cache",
 )
 
@@ -90,14 +75,17 @@ tcav.plot()
 ```
 data/
 ├── concept_images/
-│   ├── striped/       ← ~50 images per concept (e.g. from DTD dataset)
-│   ├── dotted/
-│   └── random/        ← ~50 random reference images
+│   ├── striped/striped_01/   ← concept images
+│   ├── dotted/dotted_01/     ← concept images
+│   └── random/random_01/     ← random reference images
 └── test_images/
-    └── zebra.jpg
+    ├── zebra.jpg              ← local input
+    └── zebra/                 ← global input images
 ```
 
-All paths are individually configurable — no folder structure is imposed.
+Paths are configurable. Each concept folder and the random reference folder
+must contain at least one image subfolder, as required by torchvision's
+`ImageFolder`.
 
 ---
 
@@ -114,8 +102,9 @@ All paths are individually configurable — no folder structure is imposed.
 | Clear cache | `tcav.clear_cache()` |
 | Disable cache entirely | `LocalVisualTCAV(..., cache_dir=None)` |
 | Analyze multiple layers | `layer_names=["layer2", "layer3", "layer4"]` |
+| Limit concept and random images per folder | `max_examples=100` |
 | Custom CAV function | `LocalVisualTCAV(cav_fn=my_function, ...)` |
-| Global explanation | `GlobalVisualTCAV(test_images_dir=..., ...)` |
+| Global explanation | `GlobalVisualTCAV(test_images_dir=..., target_class="zebra", ...)` |
 | Save figures | `plot(save_path="./output.png")` |
 | Command-line interface | `visual-tcav local --model resnet50 --image ...` |
 
@@ -123,8 +112,8 @@ All paths are individually configurable — no folder structure is imposed.
 
 ## GlobalVisualTCAV
 
-Run the explanation pipeline on a folder of images and get statistical
-summaries (mean, standard deviation, 95% confidence interval):
+Fixed-class analysis is the default. Supply a target class to score that
+class across all test images.
 
 ```python
 from visual_tcav import GlobalVisualTCAV
@@ -136,6 +125,7 @@ tcav = GlobalVisualTCAV(
     concept_base_dir="./data/concept_images",
     random_dir="./data/concept_images/random",
     layer_names=["layer4"],
+    target_class="zebra",
     max_test_images=50,
 )
 
@@ -144,9 +134,18 @@ tcav.statsInfo()
 tcav.plot()
 ```
 
+For ranked analysis, pass `mode="ranked"` and omit `target_class`.
+The statistics table groups scores by prediction rank across images.
+
 ---
 
 ## Custom CAV function
+
+Activation and CAV caches are keyed by model weights, preprocessing, and
+the selected image files. Custom CAV functions only write CAV entries when
+you supply a unique `cav_cache_key`. For custom model preprocessing, set
+`preprocess_cache_key` on the model wrapper to enable caching. Update these
+keys when the corresponding function changes.
 
 Replace the default centroid difference method with any custom function:
 
@@ -163,9 +162,15 @@ def normalized_cav(concept_features, random_features):
 
 tcav = LocalVisualTCAV(
     model="resnet50",
+    test_image_path="./data/test_images/zebra.jpg",
+    concept_names=["striped", "dotted"],
+    concept_base_dir="./data/concept_images",
+    layer_names=["layer4"],
     cav_fn=normalized_cav,
-    ...
+    cache_dir=None,
 )
+tcav.explain()
+tcav.plot()
 ```
 
 ---
@@ -179,8 +184,8 @@ visual-tcav info --model resnet50
 # Local explanation
 visual-tcav local \
     --model resnet50 \
-    --image ./data/zebra.jpg \
-    --concepts striped dotted \
+    --image ./data/test_images/zebra.jpg \
+    --concepts striped --concepts dotted \
     --concept-dir ./data/concept_images \
     --layers layer4 \
     --output ./results
@@ -189,40 +194,27 @@ visual-tcav local \
 visual-tcav global \
     --model resnet50 \
     --images-dir ./data/test_images/zebra \
-    --concepts striped dotted \
+    --target-class zebra \
+    --concepts striped --concepts dotted \
     --concept-dir ./data/concept_images \
     --layers layer4 \
     --output ./results
 ```
 
----
-
-## Text-to-Concept extension
-
-Generate CAVs from plain text descriptions instead of concept images,
-using CLIP and a trained Linear Aligner:
-
-```python
-from visual_tcav import TextToConcept, LocalVisualTCAV
-
-tcav = LocalVisualTCAV(model="resnet50", ...)
-t2c = TextToConcept(model_wrapper=tcav.model_wrapper)
-t2c.load_aligner("./aligners/resnet50_layer4.pt")
-
-cav = t2c.get_cav_from_text("stripes", layer_name="layer4")
-```
-
-Based on:
-> Di Santi, D., *Text-to-Concept Extension for Visual-TCAV*, Master's Thesis, Politecnico di Milano, 2025.
-> Moayeri et al., *Text-To-Concept (and Back) via Cross-Model Alignment*, ICML 2023.
+Run these commands from the repository root. Add `--no-cache` to disable
+cache reads and writes. For ranked global analysis, replace
+`--target-class zebra` with `--mode ranked`. The global command saves the
+statistics table alongside the figure.
 
 ---
 
-## Demo notebook
+## Demo notebooks
 
-See [`examples/resnet50_demo.ipynb`](examples/resnet50_demo.ipynb) for a
-complete end-to-end demonstration with ResNet50 and DTD concept images,
-covering all features with increasing complexity.
+Both demos use pretrained models and DTD images to show a multi-concept
+local explanation and a fixed-class global analysis.
+
+- [ResNet-50](demo_resnet50.ipynb)
+- [VGG16](demo_vgg16.ipynb)
 
 ---
 
@@ -245,7 +237,7 @@ If you use this package in your research, please cite:
     issn={2835-8856},
     year={2026},
     url={https://openreview.net/forum?id=SLh00W5rhu},
-    note={}
+    note={Antonio De Santis and Riccardo Campi contributed equally}
 }
 ```
 

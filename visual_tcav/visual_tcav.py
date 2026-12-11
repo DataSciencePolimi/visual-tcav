@@ -7,9 +7,13 @@ CAVs, integrated gradients, concept maps, and attribution scores.
 Both LocalVisualTCAV and GlobalVisualTCAV inherit from this class.
 """
 
+import hashlib
+import json
+import operator
 import os
 import sys
 import shutil
+import tempfile
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -26,6 +30,17 @@ from .utils import (
 )
 
 sys.dont_write_bytecode = True
+
+
+def _cache_digest(*parts) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _write_cache(value, path: str) -> None:
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as temporary_dir:
+        temporary_path = os.path.join(temporary_dir, "entry.joblib")
+        dump(value, temporary_path)
+        os.replace(temporary_path, path)
 
 
 # Supported torchvision models for string-based loading
@@ -235,7 +250,8 @@ class VisualTCAV:
     m_steps : int, optional
         Interpolation steps for Integrated Gradients. Default is 50.
     max_examples : int, optional
-        Maximum number of concept/random images to use. Default is 500.
+        Maximum number of images per concept folder and the random folder.
+        Images are selected in sorted path order. Default is 500.
     cache_dir : str, optional
         Directory for caching CAVs and activations. Default is ".cache".
         Set to None to disable caching entirely.
@@ -243,6 +259,9 @@ class VisualTCAV:
         Custom CAV computation function. Must accept two tensors of
         shape [N, C] and return a Cav object. If not provided, the
         default centroid difference method is used.
+    cav_cache_key : str, optional
+        Unique version key for a custom CAV function. Without it, only
+        the random activations are eligible for caching.
     """
 
     def __init__(
@@ -255,7 +274,13 @@ class VisualTCAV:
         max_examples: int = 500,
         cache_dir: str = ".cache",
         cav_fn: Optional[Callable] = None,
+        *,
+        cav_cache_key: str | None = None,
     ):
+        max_examples = operator.index(max_examples)
+        if max_examples < 1:
+            raise ValueError("max_examples must be at least 1.")
+
         if model_wrapper is not None:
             self.model_wrapper = model_wrapper
         elif model is not None:
@@ -270,6 +295,9 @@ class VisualTCAV:
         self.m_steps = m_steps
         self.max_examples = max_examples
         self.cache_dir = cache_dir
+        self.cav_cache_key = cav_cache_key
+        self._random_cache_signature = None
+        self._concept_cache_signatures = {}
 
         self.concept_names = []
         self.concept_dirs = {}
@@ -280,15 +308,13 @@ class VisualTCAV:
         # Main storage: computations[layer_name][concept_name] = ConceptLayer
         self.computations = {}
 
-        # Full (non-pooled) feature maps of the random images, kept in memory
-        # only while the current layer is being processed. They are needed
-        # to compute the concept emblem (see _compute_emblem) and are never
-        # written to disk. Only one layer at a time is held, because early
-        # layers have large maps (hundreds of MB for a few hundred images).
+        # Keep the current layer's random image batches for the emblem pass.
         self._random_feature_maps = {}
         self._emblem_chunk_size = 32
+        # Bound retained spatial maps per folder; pooled activations stay small.
+        self._feature_map_gpu_budget = 64 * 1024**2
 
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = self.model_wrapper.device
 
         # Use provided CAV function or fall back to centroid difference default
         self.cav_fn = cav_fn if cav_fn is not None else self._default_cav_fn
@@ -300,12 +326,62 @@ class VisualTCAV:
     # Cache management
     # -----------------------------------------------------------------------
 
+    def _image_cache_signature(self, folder: str) -> str:
+        entries = []
+        for path in self.model_wrapper.concept_image_paths(folder, self.max_examples):
+            digest = hashlib.sha256()
+            with open(path, "rb") as image:
+                for chunk in iter(lambda: image.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            entries.append((os.path.relpath(path, folder), digest.hexdigest()))
+        return _cache_digest(os.path.realpath(folder), entries)
+
+    def _prepare_cache(self) -> None:
+        """Fingerprint the inputs once for the current explanation run."""
+        self._random_cache_signature = None
+        self._concept_cache_signatures.clear()
+        self._random_feature_maps.clear()
+        if self.cache_dir is None or self.random_dir is None:
+            return
+
+        preprocessing = self.model_wrapper.preprocessing_signature()
+        if preprocessing is None:
+            return
+        model = self.model_wrapper.model
+        weights = hashlib.sha256()
+        for name, value in model.state_dict().items():
+            if (
+                not isinstance(value, torch.Tensor) or torch.nn.parameter.is_lazy(value)
+                or value.layout != torch.strided or value.is_quantized or value.is_meta
+            ):
+                return
+            weights.update(_cache_digest(name, str(value.dtype), tuple(value.shape)).encode())
+            weights.update(value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy())
+
+        self._random_cache_signature = _cache_digest(
+            self.model_wrapper.model_name, type(model).__module__, type(model).__qualname__,
+            repr(model), weights.hexdigest(), preprocessing, self.max_examples,
+            self._image_cache_signature(self.random_dir),
+        )
+        if self.cav_fn == self._default_cav_fn:
+            method = ("centroid",)
+        elif self.cav_cache_key is not None:
+            method = ("custom", self.cav_cache_key)
+        else:
+            return
+        self._concept_cache_signatures = {
+            concept: _cache_digest(
+                self._random_cache_signature, method, self._image_cache_signature(self.concept_dirs[concept])
+            )
+            for concept in self.concept_names
+        }
+
     def clear_cache(self) -> None:
         """
         Delete all cached CAVs and random activations.
 
-        Cached files are stored in ``cache_dir`` and named after the model,
-        layer, and concept. Use this method to force full recomputation on
+        Cached files are stored in ``cache_dir`` and keyed by their inputs.
+        Use this method to force full recomputation on
         the next call to explain(), or to free disk space.
 
         Uses ``shutil.rmtree`` to remove the cache directory and recreates
@@ -448,14 +524,15 @@ class VisualTCAV:
         cache_path = (
             os.path.join(
                 self.cache_dir,
-                f"random_{self.model_wrapper.model_name}_{layer_name}.joblib"
+                f"random_v3_{_cache_digest(self._random_cache_signature, layer_name)}.joblib"
             )
-            if self.cache_dir is not None else None
+            if self.cache_dir is not None and self._random_cache_signature is not None else None
         )
 
         if cache_path and not force_recompute and os.path.exists(cache_path):
             print(f"  Loading random activations from cache.")
-            return load(cache_path)
+            pooled = load(cache_path)
+            return pooled.to(self.device) if self.cav_fn == self._default_cav_fn else pooled
 
         if self.random_dir is None:
             raise ValueError(
@@ -465,24 +542,46 @@ class VisualTCAV:
 
         print(f"  Computing random activations at '{layer_name}'...")
 
-        feature_maps = self.model_wrapper.get_feature_maps_for_concept(
+        pooled, feature_maps = self._extract_concept_features(
             self.random_dir, layer_name
         )
         self._random_feature_maps.clear()
         self._random_feature_maps[layer_name] = feature_maps
 
-        # GAP reduces spatial dimensions: [N, C, H, W] -> [N, C]
-        pooled = F.adaptive_avg_pool2d(feature_maps, (1, 1))
-        pooled = pooled.squeeze(-1).squeeze(-1)
-
         if cache_path:
-            dump(pooled, cache_path)
+            _write_cache(pooled.cpu(), cache_path)
 
-        return pooled
+        return pooled if self.cav_fn == self._default_cav_fn else pooled.cpu()
 
-    def _get_random_feature_maps(self, layer_name: str) -> torch.Tensor:
+    def _extract_concept_features(
+        self, concept_dir: str, layer_name: str
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """Pool each batch on the model device and retain maps for projection."""
+        pooled_batches = []
+        feature_batches = []
+        gpu_bytes = 0
+        pinned_bytes = 0
+        for features in self.model_wrapper.iter_feature_maps_for_concept(
+            concept_dir, layer_name, max_examples=self.max_examples
+        ):
+            pooled_batches.append(F.adaptive_avg_pool2d(features, (1, 1)).flatten(1))
+            batch_bytes = features.numel() * features.element_size()
+            if features.is_cuda and gpu_bytes + batch_bytes <= self._feature_map_gpu_budget:
+                feature_batches.append(features)
+                gpu_bytes += batch_bytes
+            elif features.is_cuda and pinned_bytes + batch_bytes <= self._feature_map_gpu_budget:
+                # The projection reads these buffers on the same CUDA stream.
+                host_buffer = torch.empty_like(features, device="cpu", pin_memory=True)
+                host_buffer.copy_(features, non_blocking=True)
+                feature_batches.append(host_buffer)
+                pinned_bytes += batch_bytes
+            else:
+                feature_batches.append(features.cpu())
+        return torch.cat(pooled_batches), feature_batches
+
+    def _get_random_feature_maps(self, layer_name: str) -> list[torch.Tensor]:
         """
-        Return the full [N, C, H, W] feature maps of the random images.
+        Return the spatial feature maps of the random images in batches.
 
         Uses the maps kept in memory by _compute_random_activations() when
         available; otherwise (pooled activations were loaded from cache)
@@ -495,11 +594,8 @@ class VisualTCAV:
                     "  LocalVisualTCAV(..., random_dir='./path/to/random/', ...)"
                 )
             self._random_feature_maps.clear()
-            self._random_feature_maps[layer_name] = (
-                self.model_wrapper.get_feature_maps_for_concept(
-                    self.random_dir, layer_name
-                )
-            )
+            _, feature_maps = self._extract_concept_features(self.random_dir, layer_name)
+            self._random_feature_maps[layer_name] = feature_maps
         return self._random_feature_maps[layer_name]
 
     def _release_random_feature_maps(self, layer_name: str) -> None:
@@ -553,8 +649,8 @@ class VisualTCAV:
     def _compute_emblem(
         self,
         direction: torch.Tensor,
-        concept_feature_maps: torch.Tensor,
-        random_feature_maps: torch.Tensor,
+        concept_feature_maps: list[torch.Tensor],
+        random_feature_maps: list[torch.Tensor],
     ) -> torch.Tensor:
         """
         Compute the concept emblem used to normalize concept maps.
@@ -570,10 +666,10 @@ class VisualTCAV:
         ----------
         direction : torch.Tensor
             CAV direction. Shape: [C].
-        concept_feature_maps : torch.Tensor
-            Feature maps of the concept images. Shape: [N, C, H, W].
-        random_feature_maps : torch.Tensor
-            Feature maps of the random images. Shape: [M, C, H, W].
+        concept_feature_maps : list[torch.Tensor]
+            Spatial feature-map batches of the concept images.
+        random_feature_maps : list[torch.Tensor]
+            Spatial feature-map batches of the random images.
 
         Returns
         -------
@@ -583,20 +679,22 @@ class VisualTCAV:
         device = direction.device
         d = direction.view(1, -1, 1, 1)
 
-        def _emblems(fmaps: torch.Tensor) -> torch.Tensor:
+        def _emblems(feature_batches: list[torch.Tensor]) -> torch.Tensor:
             # Images are projected in chunks: the projected maps of a few
             # hundred images at an early layer would otherwise need
             # several GB at once. Each image is independent, so the
             # result is the same as projecting all of them together.
             values = []
-            for start in range(0, fmaps.shape[0], self._emblem_chunk_size):
-                chunk = fmaps[start:start + self._emblem_chunk_size].to(device)
-                projected = F.relu((d * chunk).sum(dim=1))              # [n, H, W]
-                values.append(contraharmonic_mean(projected, axis=(1, 2)))  # [n]
+            for features in feature_batches:
+                for chunk in features.split(self._emblem_chunk_size):
+                    chunk = chunk.to(device, non_blocking=True)
+                    projected = F.relu((d * chunk).sum(dim=1))
+                    values.append(contraharmonic_mean(projected, axis=(1, 2)))
             return torch.cat(values)
 
-        positive = torch.quantile(_emblems(concept_feature_maps), 0.5)
-        negative = torch.quantile(_emblems(random_feature_maps), 0.5)
+        # Match the reference percentile's nearest-sample, ties-to-even rule.
+        positive = torch.quantile(_emblems(concept_feature_maps), 0.5, interpolation="nearest")
+        negative = torch.quantile(_emblems(random_feature_maps), 0.5, interpolation="nearest")
         return torch.stack([positive, negative]).to(torch.float32)
 
     def _compute_cavs(
@@ -628,12 +726,13 @@ class VisualTCAV:
         Cav
             The computed CAV.
         """
+        signature = self._concept_cache_signatures.get(concept_name)
         cache_path = (
             os.path.join(
                 self.cache_dir,
-                f"cav_{self.model_wrapper.model_name}_{layer_name}_{concept_name}.joblib"
+                f"cav_v4_{_cache_digest(signature, layer_name)}.joblib"
             )
-            if self.cache_dir is not None else None
+            if self.cache_dir is not None and signature is not None else None
         )
 
         if cache_path and not force_recompute and os.path.exists(cache_path):
@@ -641,20 +740,17 @@ class VisualTCAV:
             if self._has_valid_emblem(cav):
                 print(f"  Loading CAV from cache: {concept_name} @ {layer_name}")
                 return cav.to(self.device)
-            # Cache written by an older version (scalar emblem): recompute
             print(f"  Stale CAV cache for {concept_name} @ {layer_name}, recomputing.")
 
         print(f"  Computing CAV: '{concept_name}' @ '{layer_name}'...")
 
-        feature_maps = self.model_wrapper.get_feature_maps_for_concept(
+        pooled_concepts, feature_maps = self._extract_concept_features(
             self.concept_dirs[concept_name], layer_name
         )
 
-        # GAP: [N, C, H, W] -> [N, C]
-        pooled_concepts = F.adaptive_avg_pool2d(feature_maps, (1, 1))
-        pooled_concepts = pooled_concepts.squeeze(-1).squeeze(-1)
-
-        # Delegate to cav_fn — default centroid method or user-provided function
+        # Custom CAV functions have historically received CPU tensors.
+        if self.cav_fn != self._default_cav_fn:
+            pooled_concepts = pooled_concepts.cpu()
         cav = self.cav_fn(pooled_concepts, random_activations)
 
         # The emblem needs the full spatial maps, so it is computed here
@@ -668,7 +764,7 @@ class VisualTCAV:
             )
 
         if cache_path:
-            dump(cav.cpu(), cache_path)
+            _write_cache(cav.cpu(), cache_path)
 
         return cav.to(self.device)
 
@@ -682,156 +778,79 @@ class VisualTCAV:
     # Integrated Gradients
     # -----------------------------------------------------------------------
 
-    def _interpolate_feature_maps(
-        self,
-        feature_maps: torch.Tensor,
-        baseline: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        Create m_steps interpolations between baseline and actual feature maps.
-
-        Integrated Gradients averages gradients along a straight path from
-        a zero baseline to the actual feature maps, rather than at a single point.
-
-        Parameters
-        ----------
-        feature_maps : torch.Tensor
-            Actual feature maps. Shape: [1, C, H, W].
-        baseline : torch.Tensor
-            Baseline (typically zeros). Shape: [1, C, H, W].
-
-        Returns
-        -------
-        torch.Tensor
-            Interpolated feature maps. Shape: [m_steps + 1, C, H, W]
-            (alpha = 0, 1/m, ..., 1, so that the trapezoidal rule can be
-            applied over m_steps intervals, as in the reference).
-        """
-        alphas = torch.linspace(
-            0, 1, self.m_steps + 1, device=feature_maps.device
-        ).view(self.m_steps + 1, 1, 1, 1)
-        delta = feature_maps - baseline
-        return baseline + alphas * delta
-
     def _compute_integrated_gradients(
         self,
         feature_maps: torch.Tensor,
         layer_name: str,
-        class_index: int,
+        class_indices: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Compute Integrated Gradients of a class score w.r.t. feature maps.
+        """Integrate one class score per image from a zero baseline."""
+        alphas = torch.linspace(0, 1, self.m_steps + 1, device=feature_maps.device)
+        weights = torch.ones_like(alphas)
+        weights[0] = weights[-1] = 0.5
+        steps_per_batch = max(1, self.model_wrapper.batch_size // len(feature_maps))
+        gradient_sum = torch.zeros_like(feature_maps)
 
-        Parameters
-        ----------
-        feature_maps : torch.Tensor
-            Feature maps of the test image. Shape: [1, C, H, W].
-        layer_name : str
-            Layer the feature maps come from.
-        class_index : int
-            Index of the class to explain.
+        # Accumulate the trapezoidal integral without retaining the full path.
+        alpha_batches = alphas.split(steps_per_batch)
+        weight_batches = weights.split(steps_per_batch)
+        for steps, step_weights in zip(alpha_batches, weight_batches):
+            interpolated = steps.view(-1, 1, 1, 1, 1) * feature_maps.unsqueeze(0)
+            gradients = self.model_wrapper.get_gradient_of_score(
+                interpolated.flatten(0, 1), layer_name, class_indices.repeat(len(steps)),
+                output_device=feature_maps.device,
+            ).reshape_as(interpolated)
+            gradient_sum = gradient_sum + (
+                gradients * step_weights.view(-1, 1, 1, 1, 1)
+            ).sum(dim=0)
 
-        Returns
-        -------
-        torch.Tensor
-            Integrated gradients. Shape: [C, H, W].
-        """
-        baseline = torch.zeros_like(feature_maps)
-        interpolated = self._interpolate_feature_maps(feature_maps, baseline)
-
-        # get_gradient_of_score() returns on CPU (it accumulates batches on the
-        # compute device and transfers once). Bring the result back onto the
-        # device the feature maps live on before combining the two, otherwise
-        # this line raises a device mismatch on GPU.
-        gradients = self.model_wrapper.get_gradient_of_score(
-            interpolated, layer_name, class_index
-        ).to(feature_maps.device)
-
-        # Trapezoidal rule over the m_steps intervals (reference behaviour)
-        avg_gradients = ((gradients[:-1] + gradients[1:]) / 2.0).mean(dim=0)
-
-        # Scale by the actual input change from baseline to feature maps
-        return (feature_maps.squeeze(0) - baseline.squeeze(0)) * avg_gradients
+        return feature_maps * (gradient_sum / self.m_steps)
 
     # -----------------------------------------------------------------------
-    # Concept map
+    # Concept maps
     # -----------------------------------------------------------------------
 
     def _compute_concept_map(
-        self,
-        feature_maps: torch.Tensor,
-        cav: Cav,
+        self, feature_maps: torch.Tensor, cav: Cav,
     ) -> torch.Tensor:
-        """
-        Compute the raw concept map for a test image.
+        """Project feature maps [N, C, H, W] onto the CAV to obtain [N, H, W]."""
+        direction = cav.direction.to(feature_maps.device).view(1, -1, 1, 1)
+        return F.relu((feature_maps * direction).sum(dim=1))
 
-        Analogous to GradCAM: weighted sum of feature maps using CAV direction
-        as weights, then ReLU to keep only locations where concept is present.
-
-        Parameters
-        ----------
-        feature_maps : torch.Tensor
-            Feature maps of the test image. Shape: [1, C, H, W].
-        cav : Cav
-            The CAV for the concept being analyzed.
-
-        Returns
-        -------
-        torch.Tensor
-            Raw concept map. Shape: [H, W]. Non-negative values only.
-        """
-        # Reshape direction [C] -> [C, 1, 1] for broadcasting with [C, H, W]
-        direction = cav.direction.to(self.device).view(-1, 1, 1)
-        weighted = feature_maps.squeeze(0) * direction
-        raw_map = weighted.sum(dim=0)
-        # Values below zero indicate the concept is absent — discard them
-        return F.relu(raw_map)
-
-    def _normalize_concept_map(
-        self,
-        raw_map: torch.Tensor,
-        cav: Cav,
-    ) -> torch.Tensor:
-        """
-        Normalize a raw concept map to [0, 1] using the concept emblem.
-
-        Without normalization, concept maps from different concepts or images
-        are not comparable due to differing absolute activation scales.
-
-        With the default emblem, a pair (positive, negative) computed as in
-        the reference implementation, the map is clipped to
-        [negative, positive] and rescaled linearly to [0, 1]. If a custom
-        cav_fn provides no emblem, the map is divided by its own maximum.
-
-        Parameters
-        ----------
-        raw_map : torch.Tensor
-            Raw concept map. Shape: [H, W].
-        cav : Cav
-            The CAV containing the concept emblem (scale factor).
-
-        Returns
-        -------
-        torch.Tensor
-            Normalized concept map with values in [0, 1].
-        """
+    def _normalize_concept_map(self, raw_map: torch.Tensor, cav: Cav) -> torch.Tensor:
+        """Normalize each image's concept map to the interval [0, 1]."""
         if self._has_valid_emblem(cav):
-            positive, negative = cav.concept_emblem.to(self.device)
-            if positive > negative:
-                # Values below the negative emblem are background noise
-                # (-> 0); values above the positive emblem are saturated (-> 1)
-                clipped = torch.clamp(raw_map, min=negative, max=positive)
-                return (clipped - negative) / (positive - negative)
-            # The concept is not better recognized than random noise
-            return torch.zeros_like(raw_map)
+            positive, negative = cav.concept_emblem.to(raw_map.device)
+            valid = positive > negative
+            span = torch.where(valid, positive - negative, 1.0)
+            clipped = raw_map.clamp(min=negative, max=positive)
+            return torch.where(valid, (clipped - negative) / span, 0.0)
 
-        # Fallback when a custom cav_fn provides no emblem
-        scale = raw_map.max() + 1e-10
+        # A custom CAV may provide no emblem.
+        scale = raw_map.amax(dim=(-2, -1), keepdim=True) + 1e-10
         return torch.clamp(raw_map / scale, 0.0, 1.0)
 
     # -----------------------------------------------------------------------
-    # Attribution score
+    # Attribution scores
     # -----------------------------------------------------------------------
+
+    def _prepare_binary_attribution(
+        self, feature_maps: torch.Tensor, layer_name: str,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Compute signed evidence and its per-image scale once per layer."""
+        if not self.model_wrapper.binary_classification:
+            return None
+        with torch.no_grad():
+            logits = self.model_wrapper.get_logits(feature_maps, layer_name)
+        if not self.model_wrapper.is_single_logit_binary(logits):
+            return None
+
+        logit_indices = torch.zeros(len(feature_maps), dtype=torch.long, device=feature_maps.device)
+        signed = self._compute_integrated_gradients(feature_maps, layer_name, logit_indices)
+        positive_mass = signed.clamp_min(0).sum(dim=(1, 2, 3))
+        negative_mass = (-signed).clamp_min(0).sum(dim=(1, 2, 3))
+        strongest = torch.maximum(positive_mass, negative_mass)
+        return signed, torch.where(strongest > 0, strongest, 1.0)
 
     def _compute_attribution(
         self,
@@ -839,91 +858,47 @@ class VisualTCAV:
         concept_map: torch.Tensor,
         cav: Cav,
         layer_name: str,
-        class_index: int,
+        class_indices: torch.Tensor,
+        binary_attribution: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """
-        Compute the attribution score for a concept at a layer for a class.
-
-        Combines IG with the concept map: IG identifies which feature map
-        values matter for the class, the concept map masks to the regions
-        where the concept is present, and the dot product with the rectified
-        CAV direction yields a scalar. Both operands of that dot product are
-        non-negative, so the returned score is non-negative as well.
-
-        Parameters
-        ----------
-        feature_maps : torch.Tensor
-            Feature maps of the test image. Shape: [1, C, H, W].
-        concept_map : torch.Tensor
-            Normalized concept map. Shape: [H, W].
-        cav : Cav
-            The CAV for this concept.
-        layer_name : str
-            Name of the layer.
-        class_index : int
-            Index of the class to compute attribution for.
-
-        Returns
-        -------
-        torch.Tensor
-            Scalar attribution score.
-        """
-        fmaps = feature_maps.squeeze(0)                       # [C, H, W]
-
-        # --- Integrated Gradients for this class ---------------------------
-        ig = self._compute_integrated_gradients(
-            feature_maps, layer_name, class_index
-        )
-
-        # --- Expected IG magnitude for this class --------------------------
-        # The logit gap between the real feature maps and the zero baseline
-        # sets the scale the attribution is normalized to, so that scores are
-        # comparable across classes and images.
-        with torch.no_grad():
-            logits = self.model_wrapper.get_logits(feature_maps, layer_name)[0]
-            logits_baseline = self.model_wrapper.get_logits(
-                torch.zeros_like(feature_maps), layer_name
-            )[0]
-
-        ig_expected = F.relu(logits - logits_baseline)
-        ig_expected_max = ig_expected.max()
-        if ig_expected_max > 0:
-            ig_expected = ig_expected / ig_expected_max
-        ig_expected_class = ig_expected[class_index].to(fmaps.device)
-
-        # --- Non-negative attribution tensor, rescaled ---------------------
-        # ig already equals (feature_maps - baseline) * average gradient,
-        # i.e. the reference's relu(gradient * feature_maps) once rectified.
-        attributions = F.relu(ig)
-        attributions = attributions * (
-            ig_expected_class / (attributions.sum() + 1e-10)
-        )
-
-        # --- Mask with the concept map, then pool over space ---------------
-        masked = attributions * concept_map.unsqueeze(0)
-        pooled_masked = masked.sum(dim=(1, 2))                # [C], >= 0
-
-        # --- Rectified, max-normalized CAV direction -----------------------
-        # Rectifying the direction is what keeps the final score non-negative:
-        # the dot product below is between two non-negative vectors. Layers
-        # that can emit negative feature maps get a per-channel sign
-        # correction first.
-        direction = cav.direction.to(fmaps.device)
-        if fmaps.min() < 0:
-            sign = torch.where(
-                (fmaps * concept_map.unsqueeze(0)).sum(dim=(1, 2)) < 0,
-                -1.0,
-                1.0,
-            )
-            pooled_cav_norm = F.relu(direction * sign)
+        """Return one attribution score per image for the given concept and classes."""
+        if binary_attribution is None:
+            ig = self._compute_integrated_gradients(feature_maps, layer_name, class_indices)
+            attributions = F.relu(ig)
+            mass = attributions.sum(dim=(1, 2, 3))
+            # Normalize the target logit gap against the largest positive gap.
+            with torch.no_grad():
+                logits = self.model_wrapper.get_logits(feature_maps, layer_name)
+                baseline = self.model_wrapper.get_logits(torch.zeros_like(feature_maps), layer_name)
+            gap = F.relu(logits - baseline)
+            max_gap = gap.amax(dim=1, keepdim=True)
+            gap = gap / torch.where(max_gap > 0, max_gap, 1.0)
+            weight = gap.gather(1, class_indices.reshape(-1, 1)).squeeze(1)
+            epsilon = 1e-10
         else:
-            pooled_cav_norm = F.relu(direction)
+            signed, strongest = binary_attribution
+            positive = class_indices == self.model_wrapper.positive_class_index
+            attributions = F.relu(torch.where(positive.view(-1, 1, 1, 1), signed, -signed))
+            mass = attributions.sum(dim=(1, 2, 3))
+            # The reference uses the two signed evidence totals as virtual logits.
+            weight = mass / strongest
+            epsilon = 1e-7
 
-        max_cav = pooled_cav_norm.max()
-        if max_cav > 0:
-            pooled_cav_norm = pooled_cav_norm / max_cav       # [C], in [0, 1]
+        scale = weight / (mass + epsilon)
+        attributions = attributions * scale.view(-1, 1, 1, 1)
 
-        return torch.dot(pooled_cav_norm, pooled_masked)
+        concept_mask = concept_map.unsqueeze(1)
+        pooled_masked = (attributions * concept_mask).sum(dim=(2, 3))
+
+        # Layers with negative activations correct the CAV sign per channel.
+        direction = cav.direction.to(feature_maps.device)
+        has_negative_features = feature_maps.amin(dim=(1, 2, 3)).unsqueeze(1) < 0
+        negative_channels = (feature_maps * concept_mask).sum(dim=(2, 3)) < 0
+        sign = torch.where(has_negative_features & negative_channels, -1.0, 1.0)
+        pooled_cav = F.relu(direction * sign)
+        max_cav = pooled_cav.amax(dim=1, keepdim=True)
+        pooled_cav = pooled_cav / torch.where(max_cav > 0, max_cav, 1.0)
+        return (pooled_cav * pooled_masked).sum(dim=1)
 
     # -----------------------------------------------------------------------
     # Prediction
@@ -949,7 +924,7 @@ class VisualTCAV:
         probs_np = probs[0].numpy()
 
         predictions = []
-        for rank in range(1, self.n_classes + 1):
+        for rank in range(1, min(self.n_classes, len(probs_np)) + 1):
             idx = nth_highest_index(probs_np, rank)
             predictions.append(
                 Prediction(

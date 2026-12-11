@@ -6,13 +6,30 @@ Helper classes and functions used across the visual_tcav package.
 
 import os
 import sys
+from io import BytesIO
 import numpy as np
 import torch
 from matplotlib import pyplot as plt, cm as cm
 from matplotlib.colors import LinearSegmentedColormap
 from prettytable import PrettyTable
+from PIL import Image
 
 sys.dont_write_bytecode = True
+
+
+def save_plot(figure, path, dpi):
+    """Save a plot, using an optimized palette for PNG exports."""
+    if not isinstance(path, (str, os.PathLike)) or os.path.splitext(path)[1].lower() != ".png":
+        figure.savefig(path, dpi=dpi, bbox_inches="tight")
+        return
+
+    with BytesIO() as rendered:
+        figure.savefig(rendered, format="png", dpi=dpi, bbox_inches="tight")
+        rendered.seek(0)
+        with Image.open(rendered) as image:
+            if image.mode == "RGBA" and image.getchannel("A").getextrema() == (255, 255):
+                image = image.convert("RGB")
+            image.quantize(colors=128).save(path, optimize=True, dpi=(dpi, dpi))
 
 
 # ---------------------------------------------------------------------------
@@ -292,12 +309,8 @@ class Stat:
     """
     Stores attribution statistics for the Global Explainer.
 
-    Computes mean, standard deviation, and a 95.45% confidence interval
-    (mean +/- 2 * standard error) across a list of attribution scores.
-    The lower bound is clipped to 0 since attributions are non-negative.
-
-    Uses torch primitives throughout to avoid unnecessary numpy conversions,
-    which would force data transfers between GPU and CPU on GPU machines.
+    Computes the mean, population standard deviation, and bounds at two
+    standard errors from the mean. The lower bound is clipped to zero.
 
     Attributes
     ----------
@@ -306,24 +319,25 @@ class Stat:
     mean : torch.Tensor
         Mean attribution score.
     std : torch.Tensor
-        Standard deviation (ddof=1 for unbiased estimate).
+        Population standard deviation.
     n : int
         Number of images.
     std_err : torch.Tensor
         Standard error = std / sqrt(n).
     begin : torch.Tensor
-        Lower bound of the confidence interval, clipped to 0.
+        Lower bound at two standard errors below the mean, clipped to zero.
     end : torch.Tensor
-        Upper bound of the confidence interval.
+        Upper bound at two standard errors above the mean.
     """
 
     def __init__(self, attributions: list):
+        self.n = len(attributions)
+        if self.n == 0:
+            raise ValueError("At least one attribution score is required.")
         self.attributions = attributions
         t = torch.tensor(attributions, dtype=torch.float32)
         self.mean = torch.mean(t)
-        # ddof=1 for unbiased standard deviation estimate
-        self.std = torch.std(t, correction=1)
-        self.n = len(attributions)
+        self.std = torch.std(t, correction=0)
         self.std_err = self.std / torch.sqrt(torch.tensor(self.n, dtype=torch.float32))
         # ReLU clips the lower bound to 0 — attributions cannot be negative
         self.begin = torch.relu(self.mean - self.std_err * 2)

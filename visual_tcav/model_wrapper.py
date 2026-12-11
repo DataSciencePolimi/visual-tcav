@@ -10,8 +10,11 @@ import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from PIL import Image
+from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
+from torchvision.transforms import functional as image_ops
+from torchvision.transforms._presets import ImageClassification
 from prettytable import PrettyTable
 
 sys.dont_write_bytecode = True
@@ -35,31 +38,6 @@ def _get_torchvision_weights():
             "vgg19":     tv.VGG19_Weights.DEFAULT,
         }
     return _TORCHVISION_WEIGHTS
-
-
-def _safe_batch_size(n_samples: int, desired: int = 32) -> int:
-    """
-    Find the largest batch size <= desired that evenly divides n_samples.
-
-    Uneven batches cause errors during gradient computation, so we ensure
-    every batch has exactly the same number of samples.
-
-    Parameters
-    ----------
-    n_samples : int
-        Total number of samples in the dataset.
-    desired : int
-        Starting batch size to try. Default is 32.
-
-    Returns
-    -------
-    int
-        A batch size that evenly divides n_samples.
-    """
-    size = min(desired, n_samples)
-    while size > 1 and n_samples % size != 0:
-        size -= 1
-    return size
 
 
 class _FeatureMapsModel(nn.Module):
@@ -163,11 +141,19 @@ class TorchModelWrapper:
     labels_path : str, optional
         Path to a text file with one class name per line.
     model_preprocess : callable, optional
-        Preprocessing function applied to images before inference.
+        Custom preprocessing applied to a resized image tensor. Torchvision
+        classification presets instead receive the original RGB image.
     input_size : tuple, optional
         Expected input size as (C, H, W). Default is (3, 224, 224).
     batch_size : int, optional
         Default batch size for processing multiple images. Default: 32.
+    positive_class : str, optional
+        Label associated with increasing logits in a single-logit binary
+        model. Defaults to the second label.
+    preprocess_cache_key : str, optional
+        Version key for a custom preprocessing function. Increment the key
+        when its behavior changes. Custom preprocessing bypasses the cache
+        unless a key is supplied.
 
     Examples
     --------
@@ -187,10 +173,14 @@ class TorchModelWrapper:
         model_preprocess=None,
         input_size: tuple = None,
         batch_size: int = 32,
+        *,
+        positive_class: str | None = None,
+        preprocess_cache_key: str | None = None,
     ):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model_name = model_name
         self.batch_size = batch_size
+        self.preprocess_cache_key = preprocess_cache_key
 
         # --- Load model ---
         if model is not None:
@@ -241,6 +231,9 @@ class TorchModelWrapper:
         # --- Infer input size ---
         if input_size is not None:
             self.input_size = input_size
+        elif isinstance(self.model_preprocess, ImageClassification):
+            crop_size = self.model_preprocess.crop_size
+            self.input_size = (3, crop_size[0], crop_size[-1])
         elif _weights_obj is not None and hasattr(_weights_obj, "transforms"):
             dummy = torch.randn(3, 512, 512)
             processed = _weights_obj.transforms()(dummy)
@@ -267,6 +260,9 @@ class TorchModelWrapper:
             )
 
         self.binary_classification = len(self.labels) == 2
+        if positive_class is not None and not self.binary_classification:
+            raise ValueError("positive_class requires exactly two labels.")
+        self.positive_class_index = 1 if positive_class is None else self.label_to_id(positive_class)
 
     # -----------------------------------------------------------------------
     # Label utilities
@@ -350,33 +346,42 @@ class TorchModelWrapper:
     # Predictions
     # -----------------------------------------------------------------------
 
-    def get_predictions(self, data) -> torch.Tensor:
+    def get_predictions(self, data, *, output_device="cpu") -> torch.Tensor:
         """
-        Run one or more images through the model and return softmax probabilities.
+        Run one or more images through the model and return class probabilities.
 
         Parameters
         ----------
         data : torch.Tensor or DataLoader
-            A single image tensor of shape [1, C, H, W], or a DataLoader.
+            An image batch of shape [N, C, H, W], or a DataLoader.
+        output_device : str or torch.device
+            Destination for the probabilities. Defaults to CPU.
 
         Returns
         -------
         torch.Tensor
-            Softmax probabilities of shape [N, num_classes].
+            Class probabilities of shape [N, num_classes].
         """
-        softmax = nn.Softmax(dim=1)
-        outputs = []
+        with torch.no_grad():
+            if isinstance(data, DataLoader):
+                return torch.cat([
+                    self._predict_probabilities(images).to(output_device)
+                    for images, _ in data
+                ])
+            return self._predict_probabilities(data).to(output_device)
 
-        if isinstance(data, DataLoader):
-            with torch.no_grad():
-                for batch_input, _ in data:
-                    batch_input = batch_input.to(self.device)
-                    outputs.append(softmax(self.model(batch_input)).detach().cpu())
-            return torch.cat(outputs, dim=0)
-        else:
-            with torch.no_grad():
-                data = data.to(self.device)
-                return softmax(self.model(data)).detach().cpu()
+    def is_single_logit_binary(self, logits: torch.Tensor) -> bool:
+        return self.binary_classification and logits.shape[1] == 1
+
+    def _predict_probabilities(self, images: torch.Tensor) -> torch.Tensor:
+        logits = self.model(images.to(self.device, non_blocking=True))
+        if logits.ndim == 1:
+            logits = logits.unsqueeze(1)
+        if self.is_single_logit_binary(logits):
+            positive = logits.sigmoid()
+            probabilities = torch.cat((1 - positive, positive), dim=1)
+            return probabilities if self.positive_class_index == 1 else probabilities.flip((1,))
+        return logits.softmax(dim=1)
 
     # -----------------------------------------------------------------------
     # Feature maps
@@ -398,7 +403,7 @@ class TorchModelWrapper:
         torch.Tensor
             Feature maps of shape [batch, channels, H, W].
         """
-        imgs = imgs.to(self.device)
+        imgs = imgs.to(self.device, non_blocking=True)
         f_model = _FeatureMapsModel(self.model, layer_name).to(self.device)
         with torch.no_grad():
             return f_model(imgs)
@@ -421,13 +426,18 @@ class TorchModelWrapper:
         torch.Tensor
             Feature maps of shape [N, channels, H, W].
         """
-        all_feature_maps = []
-        for batch_imgs, _ in self._get_images_for_concept(concept_path):
-            batch_imgs = batch_imgs.to(self.device)
-            fmaps = self.get_feature_maps(batch_imgs, layer_name)
-            # Keep on GPU during accumulation — move to CPU once at the end
-            all_feature_maps.append(fmaps.detach())
-        return torch.cat(all_feature_maps, dim=0).cpu()
+        batches = [
+            features.cpu()
+            for features in self.iter_feature_maps_for_concept(concept_path, layer_name)
+        ]
+        return torch.cat(batches)
+
+    def iter_feature_maps_for_concept(
+        self, concept_path: str, layer_name: str, *, max_examples: int | None = None
+    ):
+        """Yield one concept image batch of feature maps on the model device."""
+        for images, _ in self._get_images_for_concept(concept_path, max_examples=max_examples):
+            yield self.get_feature_maps(images, layer_name)
 
     # -----------------------------------------------------------------------
     # Logits
@@ -454,7 +464,8 @@ class TorchModelWrapper:
         if feature_maps.dim() == 3:
             feature_maps = feature_maps.unsqueeze(0)
         l_model = _LogitsModel(self.model, layer_name).to(self.device)
-        return l_model(feature_maps)
+        logits = l_model(feature_maps)
+        return logits.unsqueeze(1) if logits.ndim == 1 else logits
 
     # -----------------------------------------------------------------------
     # Gradients
@@ -464,7 +475,9 @@ class TorchModelWrapper:
         self,
         feature_maps: torch.Tensor,
         layer_name: str,
-        target_class_index: int,
+        target_class_index: int | torch.Tensor,
+        *,
+        output_device="cpu",
     ) -> torch.Tensor:
         """
         Compute the gradient of the target class score w.r.t. feature maps.
@@ -479,8 +492,10 @@ class TorchModelWrapper:
             Interpolated feature maps. Shape: [steps, C, H, W].
         layer_name : str
             Name of the layer the feature maps came from.
-        target_class_index : int
-            Index of the class to explain.
+        target_class_index : int or torch.Tensor
+            A single target class or one class index per feature map.
+        output_device : str or torch.device
+            Destination for the gradients. Defaults to CPU.
 
         Returns
         -------
@@ -488,22 +503,53 @@ class TorchModelWrapper:
             Gradients of shape [steps, C, H, W].
         """
         gradients = []
-        batch_size = _safe_batch_size(len(feature_maps), desired=self.batch_size)
-
-        for i in range(0, len(feature_maps), batch_size):
-            batch = feature_maps[i: i + batch_size].to(self.device)
-            inputs = batch.detach().clone().requires_grad_(True)
-            logits = self.get_logits(inputs, layer_name)
-            score = logits[:, target_class_index].sum()
-            score.backward()
-            # Keep on GPU during accumulation — move to CPU once at the end
-            gradients.append(inputs.grad.detach())
-
-        return torch.cat(gradients, dim=0).cpu()
+        with torch.enable_grad():
+            for start in range(0, len(feature_maps), self.batch_size):
+                stop = start + self.batch_size
+                inputs = feature_maps[start:stop].detach().to(self.device)
+                inputs.requires_grad_(True)
+                logits = self.get_logits(inputs, layer_name)
+                if isinstance(target_class_index, torch.Tensor):
+                    indices = target_class_index[start:stop].to(logits.device)
+                    scores = logits.gather(1, indices.reshape(-1, 1))
+                else:
+                    scores = logits[:, target_class_index]
+                gradient, = torch.autograd.grad(scores.sum(), inputs)
+                gradients.append(gradient.to(output_device))
+        return gradients[0] if len(gradients) == 1 else torch.cat(gradients)
 
     # -----------------------------------------------------------------------
     # Image loading
     # -----------------------------------------------------------------------
+
+    def prepare_display_image(self, image: Image.Image) -> Image.Image:
+        """Apply the resize and crop used to align the displayed image."""
+        preset = self.model_preprocess
+        if isinstance(preset, ImageClassification):
+            image = image_ops.resize(image, preset.resize_size, interpolation=preset.interpolation)
+            return image_ops.center_crop(image, preset.crop_size)
+        return image_ops.resize(image, self.input_size[-2:])
+
+    def preprocess_image(self, image: Image.Image) -> torch.Tensor:
+        """Transform an RGB image into the tensor consumed by the model."""
+        if isinstance(self.model_preprocess, ImageClassification):
+            return self.model_preprocess(image)
+        return self.model_preprocess(image_ops.to_tensor(self.prepare_display_image(image)))
+
+    def preprocessing_signature(self) -> tuple | None:
+        """Identify deterministic preprocessing settings for feature caches."""
+        preset = self.model_preprocess
+        if type(preset) is ImageClassification:
+            return (
+                "torchvision", preset.resize_size, preset.crop_size,
+                preset.mean, preset.std, str(preset.interpolation),
+                getattr(preset, "antialias", None),
+            )
+        if type(preset) is nn.Identity:
+            return ("resize", self.input_size)
+        if self.preprocess_cache_key is not None:
+            return ("custom", self.input_size, self.preprocess_cache_key)
+        return None
 
     def _get_image_folder(
         self, concept_path: str, preprocess: bool = True
@@ -525,31 +571,27 @@ class TorchModelWrapper:
         datasets.ImageFolder
             Dataset ready to be wrapped in a DataLoader.
         """
-        C, H, W = self.input_size
-
-        if preprocess:
-            transform = transforms.Compose([
-                transforms.Resize(
-                    (H, W),
-                    interpolation=transforms.InterpolationMode.BILINEAR
-                ),
-                transforms.CenterCrop((H, W)),
-                transforms.ToTensor(),
-                self.model_preprocess,
-            ])
-        else:
-            transform = transforms.Compose([
-                transforms.Resize(
-                    (H, W),
-                    interpolation=transforms.InterpolationMode.BILINEAR
-                ),
-                transforms.CenterCrop((H, W)),
-                transforms.ToTensor(),
-            ])
+        transform = self.preprocess_image if preprocess else transforms.Compose([
+            self.prepare_display_image, image_ops.to_tensor,
+        ])
 
         return datasets.ImageFolder(root=concept_path, transform=transform)
 
-    def _get_images_for_concept(self, concept_path: str) -> DataLoader:
+    def _select_concept_images(self, concept_path: str, max_examples: int | None) -> Subset:
+        dataset = self._get_image_folder(concept_path)
+        indices = range(len(dataset))
+        if max_examples is not None and max_examples < len(dataset):
+            indices = sorted(indices, key=lambda index: dataset.samples[index][0])[:max_examples]
+        return Subset(dataset, indices)
+
+    def concept_image_paths(self, concept_path: str, max_examples: int) -> list[str]:
+        """Return the paths in the same order used by feature extraction."""
+        selection = self._select_concept_images(concept_path, max_examples)
+        return [selection.dataset.samples[index][0] for index in selection.indices]
+
+    def _get_images_for_concept(
+        self, concept_path: str, *, max_examples: int | None = None
+    ) -> DataLoader:
         """
         Load concept images and return them as a DataLoader.
 
@@ -557,15 +599,17 @@ class TorchModelWrapper:
         ----------
         concept_path : str
             Path to the concept folder (ImageFolder format).
+        max_examples : int, optional
+            Load at most this many images, selected in sorted path order.
 
         Returns
         -------
         DataLoader
             Yields batches of preprocessed images.
         """
-        image_folder = self._get_image_folder(concept_path)
-        batch_size = _safe_batch_size(len(image_folder), desired=self.batch_size)
+        image_set = self._select_concept_images(concept_path, max_examples)
         # num_workers=0 required for Windows compatibility
         return DataLoader(
-            image_folder, batch_size=batch_size, shuffle=False, num_workers=0
+            image_set, batch_size=self.batch_size, shuffle=False, num_workers=0,
+            pin_memory=self.device.type == "cuda",
         )

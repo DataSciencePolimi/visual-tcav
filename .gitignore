@@ -5,6 +5,7 @@ __pycache__/
 
 # Virtual environments
 venv/
+.venv/
 env/
 .env/
 
@@ -27,6 +28,6 @@ Thumbs.db
 # VS Code
 .vscode/
 
-# Distribution zip — sent to supervisors for review, not needed in repo
+# Distribution zip
 visual_tcav_package.zip
 *.zip

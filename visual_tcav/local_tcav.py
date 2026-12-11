@@ -13,12 +13,12 @@ import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torchvision import transforms
-from PIL import Image
+from PIL import Image, ImageFilter
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 
 from .visual_tcav import VisualTCAV
-from .utils import DEFAULT_COLORMAP
+from .utils import DEFAULT_COLORMAP, save_plot
 
 sys.dont_write_bytecode = True
 
@@ -38,10 +38,10 @@ class LocalVisualTCAV(VisualTCAV):
 
         tcav = LocalVisualTCAV(
             model="resnet50",
-            test_image_path="./zebra.jpg",
+            test_image_path="./data/test_images/zebra.jpg",
             concept_names=["striped", "dotted"],
-            concept_base_dir="./concept_images",
-            random_dir="./concept_images/random",
+            concept_base_dir="./data/concept_images",
+            random_dir="./data/concept_images/random",
             layer_names=["layer4"],
         )
         tcav.explain()
@@ -82,6 +82,8 @@ class LocalVisualTCAV(VisualTCAV):
     cav_fn : callable, optional
         Custom CAV computation function. Must accept two tensors of
         shape [N, C] and return a Cav object.
+    cav_cache_key : str, optional
+        Unique version key to enable caching for a custom CAV function.
     """
 
     def __init__(
@@ -100,6 +102,8 @@ class LocalVisualTCAV(VisualTCAV):
         max_examples: int = 500,
         cache_dir: str = ".cache",
         cav_fn=None,
+        *,
+        cav_cache_key: str | None = None,
     ):
         super().__init__(
             model=model,
@@ -110,6 +114,7 @@ class LocalVisualTCAV(VisualTCAV):
             max_examples=max_examples,
             cache_dir=cache_dir,
             cav_fn=cav_fn,
+            cav_cache_key=cav_cache_key,
         )
 
         self.test_image_path = None
@@ -156,30 +161,10 @@ class LocalVisualTCAV(VisualTCAV):
             raise FileNotFoundError(f"Test image not found at: {image_path}")
 
         self.test_image_path = image_path
-        image = Image.open(image_path).convert("RGB")
-        C, H, W = self.model_wrapper.input_size
-
-        preprocess = transforms.Compose([
-            transforms.Resize(
-                (H, W),
-                interpolation=transforms.InterpolationMode.BILINEAR
-            ),
-            transforms.CenterCrop((H, W)),
-            transforms.ToTensor(),
-            self.model_wrapper.model_preprocess,
-        ])
-        # unsqueeze(0) adds the batch dimension: [C, H, W] -> [1, C, H, W]
-        self.test_image_tensor = preprocess(image).unsqueeze(0)
-
-        # Unnormalized image for overlaying concept map heatmaps in plot()
-        display_transform = transforms.Compose([
-            transforms.Resize(
-                (H, W),
-                interpolation=transforms.InterpolationMode.BILINEAR
-            ),
-            transforms.CenterCrop((H, W)),
-        ])
-        self.test_image_display = display_transform(image)
+        with Image.open(image_path) as source:
+            image = source.convert("RGB")
+        self.test_image_tensor = self.model_wrapper.preprocess_image(image).unsqueeze(0)
+        self.test_image_display = self.model_wrapper.prepare_display_image(image)
 
         print(f"Test image loaded: {os.path.basename(image_path)}")
 
@@ -258,7 +243,7 @@ class LocalVisualTCAV(VisualTCAV):
             raise RuntimeError(
                 "concept_names not set. Pass it to the constructor:\n"
                 "  LocalVisualTCAV(..., concept_names=['striped', 'dotted'], "
-                "concept_base_dir='./concept_images', ...)"
+                "concept_base_dir='./data/concept_images', ...)"
             )
         if not self.layer_names:
             raise RuntimeError(
@@ -270,6 +255,7 @@ class LocalVisualTCAV(VisualTCAV):
         # Auto-call predict() so the user is never blocked by a missing call
         if not self.target_classes:
             self.predict()
+        self._prepare_cache()
 
         print(f"\nRunning LocalVisualTCAV explanation...")
         print(f"  Image:    {os.path.basename(self.test_image_path)}")
@@ -280,6 +266,8 @@ class LocalVisualTCAV(VisualTCAV):
             f"{[self.model_wrapper.id_to_label(i) for i in self.target_classes]}\n"
         )
 
+        image = self.test_image_tensor.to(self.device, non_blocking=True)
+        class_indices = torch.tensor(self.target_classes, dtype=torch.long, device=self.device)
         for layer_name in self.layer_names:
             print(f"Layer: {layer_name}")
 
@@ -287,9 +275,8 @@ class LocalVisualTCAV(VisualTCAV):
                 layer_name, force_recompute=force_recompute
             )
 
-            feature_maps = self.model_wrapper.get_feature_maps(
-                self.test_image_tensor, layer_name
-            ).to(self.device)
+            feature_maps = self.model_wrapper.get_feature_maps(image, layer_name)
+            binary_attribution = self._prepare_binary_attribution(feature_maps, layer_name)
 
             for concept_name in self.concept_names:
                 print(f"  Concept: {concept_name}")
@@ -304,24 +291,22 @@ class LocalVisualTCAV(VisualTCAV):
 
                 raw_map = self._compute_concept_map(feature_maps, cav)
                 concept_map = self._normalize_concept_map(raw_map, cav)
-                self.computations[layer_name][concept_name].concept_map = (
-                    concept_map.detach().cpu()
-                )
-
-                for class_index in self.target_classes:
-                    attribution = self._compute_attribution(
-                        feature_maps=feature_maps,
-                        concept_map=concept_map,
-                        cav=cav,
-                        layer_name=layer_name,
-                        class_index=class_index,
+                scores = [
+                    self._compute_attribution(
+                        feature_maps, concept_map, cav, layer_name, target.reshape(1),
+                        binary_attribution=binary_attribution,
                     )
-                    self.computations[layer_name][concept_name].attributions[
-                        class_index
-                    ] = attribution.detach().cpu()
+                    for target in class_indices.unbind()
+                ]
 
-                    class_name = self.model_wrapper.id_to_label(class_index)
-                    print(f"    {class_name}: {attribution.item():.4f}")
+                computation = self.computations[layer_name][concept_name]
+                computation.concept_map = concept_map[0].detach().cpu()
+                if scores:
+                    attributions = torch.cat(scores).detach().cpu()
+                    for class_index, attribution in zip(self.target_classes, attributions):
+                        computation.attributions[class_index] = attribution
+                        class_name = self.model_wrapper.id_to_label(class_index)
+                        print(f"    {class_name}: {attribution.item():.4f}")
 
             # The full random feature maps of this layer are no longer needed
             self._release_random_feature_maps(layer_name)
@@ -337,121 +322,122 @@ class LocalVisualTCAV(VisualTCAV):
         colormap=None,
         figsize: tuple = None,
         save_path: str = None,
+        *,
+        paper: bool = False,
+        dpi: float = 96,
     ) -> None:
+        """Show per-layer attribution tables and concept heatmaps.
+
+        Each concept has its own panel. The default layout includes example
+        concept images. Set paper=True for a compact layout without them.
+        figsize sets the size of the whole figure. save_path saves the figure
+        instead of displaying it. dpi controls the resolution of displayed
+        and saved raster figures.
         """
-        Visualize concept maps and attribution scores.
-
-        Creates a grid with one row per concept:
-        - Left columns: concept map heatmap overlaid on the original image.
-          Red/yellow = high concept presence, black = absent.
-        - Last column: attribution scores per class as a bar chart.
-
-        Parameters
-        ----------
-        colormap : CustomColormap, optional
-            Colormap for heatmaps. Defaults to DEFAULT_COLORMAP.
-        figsize : tuple, optional
-            Figure size as (width, height). Auto-computed if not provided.
-        save_path : str, optional
-            If provided, saves the figure to this path instead of displaying.
-
-        Raises
-        ------
-        RuntimeError
-            If explain() has not been called yet.
-        """
-        has_results = any(
-            self.computations[layer][concept].concept_map is not None
-            for layer in self.layer_names
-            for concept in self.concept_names
-        )
-        if not has_results:
-            raise RuntimeError(
-                "No results found. Call explain() before plot()."
-            )
+        concepts = [
+            concept for concept in self.concept_names
+            if any(self.computations[layer][concept].concept_map is not None
+                   for layer in self.layer_names)
+        ]
+        if not concepts:
+            raise RuntimeError("No results found. Call explain() before plot().")
 
         if colormap is None:
             colormap = DEFAULT_COLORMAP
 
-        n_concepts = len(self.concept_names)
         n_layers = len(self.layer_names)
-        n_cols = n_layers + 1
-
         if figsize is None:
-            col_width = max(5, 16 // max(n_cols, 1))
-            figsize = (n_cols * col_width, n_concepts * 5)
+            figsize = (2.1 * n_layers + 0.85, (3.6 if paper else 4.35) * len(concepts))
 
-        fig = plt.figure(figsize=figsize)
-        fig.suptitle(
-            f"Visual-TCAV — {os.path.basename(self.test_image_path)}",
-            fontsize=14,
-            fontweight="bold",
-        )
+        fig = plt.figure(figsize=figsize, dpi=dpi, layout="constrained")
+        panels = fig.subfigures(len(concepts), 1, squeeze=False)[:, 0]
+        for panel in panels[:-1]:
+            panel.add_artist(Line2D(
+                (0.04, 0.96), (0, 0), transform=panel.transSubfigure,
+                color="0.7", linewidth=0.8, clip_on=False,
+            ))
+        display_image = self.test_image_display
+        size = (display_image.height, display_image.width)
+        ratios = (1, 3.5) if paper else (2, 5, 2)
 
-        display_np = np.array(self.test_image_display)
-        _, H, W = self.model_wrapper.input_size
-
-        for row_idx, concept_name in enumerate(self.concept_names):
-            for col_idx, layer_name in enumerate(self.layer_names):
-                ax = fig.add_subplot(
-                    n_concepts, n_cols, row_idx * n_cols + col_idx + 1
+        for panel, concept_name in zip(panels, concepts):
+            grid = panel.add_gridspec(len(ratios), 3 * n_layers, height_ratios=ratios)
+            if not paper:
+                panel.suptitle(
+                    f"{self.model_wrapper.model_name} architecture\n{concept_name} concept",
+                    fontsize=10, fontweight="bold", fontstyle="italic",
                 )
+                concept_dir = self.concept_dirs.get(concept_name)
+                if concept_dir and os.path.isdir(concept_dir):
+                    try:
+                        examples = self.model_wrapper._get_image_folder(concept_dir, preprocess=False)
+                    except FileNotFoundError:
+                        examples = ()
+                    gallery = grid[2, :].subgridspec(1, 3 * n_layers, wspace=0.05)
+                    for index in range(min(len(examples), 3 * n_layers)):
+                        image, _ = examples[index]
+                        ax = panel.add_subplot(gallery[0, index])
+                        ax.imshow(image.permute(1, 2, 0))
+                        ax.set_axis_off()
+            elif len(concepts) > 1:
+                panel.suptitle(f"{concept_name} concept", fontsize=10, fontstyle="italic")
 
-                concept_map = (
-                    self.computations[layer_name][concept_name].concept_map
+            for index, layer_name in enumerate(self.layer_names):
+                columns = slice(3 * index, 3 * (index + 1))
+                computation = self.computations[layer_name][concept_name]
+                map_ax = panel.add_subplot(grid[1, columns])
+                map_ax.imshow(display_image)
+                map_ax.set_axis_off()
+
+                if computation.concept_map is not None:
+                    concept_map = computation.concept_map.detach().cpu().float()
+                    upscaled = F.interpolate(
+                        concept_map[None, None], size=size, mode="bilinear", align_corners=False
+                    )[0, 0].numpy()
+                    grayscale = Image.fromarray(np.uint8(np.clip(upscaled, 0, 1) * 255))
+                    heatmap = np.asarray(grayscale.filter(ImageFilter.GaussianBlur(radius=20))) / 255
+                    peak = heatmap.max()
+                    original_peak = float(concept_map.max())
+                    if 0 < peak < original_peak:
+                        heatmap *= original_peak / peak
+                    plt.sca(map_ax)
+                    colormap.imshow(heatmap)
+
+                table_ax = panel.add_subplot(grid[0, columns])
+                table_ax.set_axis_off()
+                layer_label = f"{layer_name} layer" if len(layer_name) <= 11 else layer_name
+                table_ax.set_title(
+                    layer_label, fontsize=9,
+                    fontweight="bold", fontstyle="italic",
                 )
+                rows = []
+                for class_index in self.target_classes:
+                    if class_index not in computation.attributions:
+                        continue
+                    label = self.model_wrapper.id_to_label(class_index).replace("-", " ")
+                    if len(label) > 12:
+                        label = label[:12] + "‥"
+                    value = float(computation.attributions[class_index])
+                    formatted = f"{value:.1e}" if 0 < value < 0.001 else f"{value:.2g}"
+                    rows.append((label, formatted.replace("e-0", "e-")))
 
-                # Bilinear upscaling gives a smooth overlay
-                # (nearest-neighbor would produce a blocky 7x7 grid)
-                concept_map_upscaled = F.interpolate(
-                    concept_map.unsqueeze(0).unsqueeze(0).float(),
-                    size=(H, W),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze().numpy()
+                if rows:
+                    height = min(0.92, 0.2 * (len(rows) + 1))
+                    table = table_ax.table(
+                        cellText=rows, colLabels=("Class", "Attrib."),
+                        colWidths=(0.625, 0.375), colColours=("silver", "silver"),
+                        cellLoc="center", bbox=(0, (1 - height) / 2, 1, height),
+                    )
+                    table.set_fontsize(7 if paper else 8)
+                    for (row, column), cell in table.get_celld().items():
+                        text = cell.get_text()
+                        if row == 0 or column == 1:
+                            text.set_weight("bold")
+                        else:
+                            text.set_style("italic")
 
-                ax.imshow(display_np)
-                colormap.imshow(concept_map_upscaled)
-                ax.set_title(f"{concept_name}\n{layer_name}", fontsize=9)
-                ax.axis("off")
-
-            ax_bar = fig.add_subplot(
-                n_concepts, n_cols, row_idx * n_cols + n_layers + 1
-            )
-
-            class_labels = []
-            attribution_values = []
-
-            for class_index in self.target_classes:
-                attribution = self.computations[
-                    self.layer_names[-1]
-                ][concept_name].attributions.get(class_index, 0.0)
-                class_labels.append(
-                    self.model_wrapper.id_to_label(class_index)
-                )
-                attribution_values.append(float(attribution))
-
-            bars = ax_bar.barh(
-                class_labels, attribution_values, color="steelblue"
-            )
-            ax_bar.set_xlabel("Attribution score")
-            ax_bar.set_title(f"{concept_name}\nattributions", fontsize=9)
-            max_val = max(attribution_values) if attribution_values else 1.0
-            ax_bar.set_xlim(left=0, right=max(max_val * 1.2, 0.01))
-
-            for bar, val in zip(bars, attribution_values):
-                ax_bar.text(
-                    bar.get_width() + 0.001,
-                    bar.get_y() + bar.get_height() / 2,
-                    f"{val:.4f}",
-                    va="center",
-                    fontsize=8,
-                )
-
-        plt.tight_layout()
-
-        if save_path is not None:
-            plt.savefig(save_path, dpi=150, bbox_inches="tight")
-            print(f"Plot saved to: {save_path}")
-        else:
+        if save_path is None:
             plt.show()
+        else:
+            save_plot(fig, save_path, dpi)
+            print(f"Plot saved to: {save_path}")

@@ -12,28 +12,25 @@ Usage
     # Local explanation (single image)
     visual-tcav local \\
         --model resnet50 \\
-        --image ./zebra.jpg \\
-        --concepts striped dotted \\
-        --concept-dir ./concept_images \\
+        --image ./data/test_images/zebra.jpg \\
+        --concepts striped --concepts dotted \\
+        --concept-dir ./data/concept_images \\
         --layers layer4 \\
         --output ./results
 
     # Global explanation (folder of images)
     visual-tcav global \\
         --model resnet50 \\
-        --images-dir ./test_images/zebra \\
-        --concepts striped dotted \\
-        --concept-dir ./concept_images \\
+        --images-dir ./data/test_images/zebra \\
+        --target-class zebra \\
+        --concepts striped --concepts dotted \\
+        --concept-dir ./data/concept_images \\
         --layers layer4 \\
         --output ./results
 
     # Show available layers for a model
     visual-tcav info --model resnet50
 
-Install
--------
-    pip install visual-tcav
-    # Then run: visual-tcav --help
 """
 
 import sys
@@ -112,7 +109,7 @@ def info(model):
     required=True,
     type=str,
     help=(
-        "Model name (e.g. resnet50) or path to a saved .pt model file."
+        "Model name (e.g. resnet50)."
     ),
 )
 @click.option(
@@ -190,7 +187,7 @@ def info(model):
     "--no-cache",
     is_flag=True,
     default=False,
-    help="Disable caching. Forces recomputation of all CAVs and activations.",
+    help="Disable cache reads and writes for this run.",
 )
 def local(model, image, concepts, concept_dir, random_dir, layers,
           n_classes, m_steps, output, cache_dir, no_cache):
@@ -204,9 +201,9 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
 
         visual-tcav local \\
             --model resnet50 \\
-            --image ./zebra.jpg \\
+            --image ./data/test_images/zebra.jpg \\
             --concepts striped --concepts dotted \\
-            --concept-dir ./concept_images \\
+            --concept-dir ./data/concept_images \\
             --layers layer4 \\
             --output ./results
     """
@@ -224,8 +221,6 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
     click.echo(f"  Layers:   {list(layers)}")
     click.echo(f"  Output:   {save_path}\n")
 
-    use_cache = not no_cache
-
     tcav = LocalVisualTCAV(
         model=model,
         test_image_path=image,
@@ -235,11 +230,11 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
         layer_names=list(layers),
         n_classes=n_classes,
         m_steps=m_steps,
-        cache_dir=cache_dir,
+        cache_dir=None if no_cache else cache_dir,
     )
 
     tcav.predict().info()
-    tcav.explain(force_recompute=not use_cache)
+    tcav.explain()
     tcav.plot(save_path=save_path)
 
     click.echo(f"\nDone. Figure saved to: {save_path}")
@@ -254,7 +249,7 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
     "--model", "-m",
     required=True,
     type=str,
-    help="Model name (e.g. resnet50) or path to a saved .pt model file.",
+    help="Model name (e.g. resnet50).",
 )
 @click.option(
     "--images-dir", "-id",
@@ -300,12 +295,17 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
     help="Number of top predicted classes to explain.",
 )
 @click.option(
+    "--mode",
+    type=click.Choice(["fixed", "ranked"]),
+    default="fixed",
+    show_default=True,
+    help="Explain a fixed class or aggregate by prediction rank.",
+)
+@click.option(
     "--target-class",
     default=None,
     type=str,
-    help="Fixed class to compute attributions for on every image "
-         "(e.g. 'zebra'), as in the reference method. If omitted, the "
-         "top --n-classes predictions of each image are used.",
+    help="Class to explain for every image (e.g. 'zebra'). Required in fixed mode.",
 )
 @click.option(
     "--m-steps",
@@ -339,24 +339,26 @@ def local(model, image, concepts, concept_dir, random_dir, layers,
     "--no-cache",
     is_flag=True,
     default=False,
-    help="Disable caching. Forces recomputation of all CAVs and activations.",
+    help="Disable cache reads and writes for this run.",
 )
 def global_cmd(model, images_dir, concepts, concept_dir, random_dir, layers,
-               n_classes, target_class, m_steps, max_images, output, cache_dir,
+               n_classes, mode, target_class, m_steps, max_images, output, cache_dir,
                no_cache):
     """
     Explain a class of images using GlobalVisualTCAV.
 
     Runs the pipeline on a folder of images and computes attribution statistics
-    (mean, standard deviation, 95% confidence interval) across all images.
+    (mean, population standard deviation, and bounds at two standard errors)
+    across all images.
 
     Example:
 
         visual-tcav global \\
             --model resnet50 \\
-            --images-dir ./test_images/zebra \\
+            --images-dir ./data/test_images/zebra \\
+            --target-class zebra \\
             --concepts striped --concepts dotted \\
-            --concept-dir ./concept_images \\
+            --concept-dir ./data/concept_images \\
             --layers layer4 \\
             --output ./results
     """
@@ -376,27 +378,30 @@ def global_cmd(model, images_dir, concepts, concept_dir, random_dir, layers,
     click.echo(f"  Max images: {max_images}")
     click.echo(f"  Output:     {output}\n")
 
-    use_cache = not no_cache
+    try:
+        tcav = GlobalVisualTCAV(
+            model=model,
+            test_images_dir=images_dir,
+            concept_names=list(concepts),
+            concept_base_dir=concept_dir,
+            random_dir=random_dir,
+            layer_names=list(layers),
+            n_classes=n_classes,
+            mode=mode,
+            target_class=target_class,
+            m_steps=m_steps,
+            max_test_images=max_images,
+            cache_dir=None if no_cache else cache_dir,
+        )
+    except ValueError as error:
+        raise click.UsageError(str(error)) from error
 
-    tcav = GlobalVisualTCAV(
-        model=model,
-        test_images_dir=images_dir,
-        concept_names=list(concepts),
-        concept_base_dir=concept_dir,
-        random_dir=random_dir,
-        layer_names=list(layers),
-        n_classes=n_classes,
-        target_class=target_class,
-        m_steps=m_steps,
-        max_test_images=max_images,
-        cache_dir=cache_dir,
-    )
-
-    tcav.explain(force_recompute=not use_cache)
-    tcav.statsInfo()
+    tcav.explain()
+    tcav.statsInfo(save_path=stats_path)
     tcav.plot(save_path=plot_path)
 
     click.echo(f"\nDone. Figure saved to: {plot_path}")
+    click.echo(f"Stats saved to: {stats_path}")
 
 
 # ---------------------------------------------------------------------------
